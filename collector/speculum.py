@@ -46,10 +46,14 @@ import config as spec_config
 import engines
 import history
 import hostinfo
+import fleet
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST = "127.0.0.1"
 PORT = 8792
+VERSION = "2.0"
+GPU_REPORTERS = []
+GPU_LOCAL = True
 
 LLAMA_SWAP = "http://127.0.0.1:9090"
 STRATA = "http://127.0.0.1:8080"
@@ -61,7 +65,7 @@ PROBE_SLOW = 5.0                # timeout for sources that may be down
 PROBE_FAST = 3.0                # timeout for sources that should be up
 GPU_CMD = [
     "nvidia-smi",
-    "--query-gpu=name,driver_version,temperature.gpu,utilization.gpu,"
+    "--query-gpu=index,name,driver_version,temperature.gpu,utilization.gpu,"
     "power.draw,power.limit,memory.used,memory.total,clocks.sm,clocks.mem,"
     "fan.speed,pcie.link.gen.current,pcie.link.width.current",
     "--format=csv,noheader,nounits", "-lms", "1000",
@@ -78,6 +82,7 @@ class State:
         self.t0 = time.time()
         self.gpu = {"present": None, "last": None,
                     "hist": collections.deque(maxlen=HIST_SECONDS)}
+        self.gpus = {}             # stable key -> independent GPU record
         self.host = {"last": None, "hist": collections.deque(maxlen=HIST_SECONDS)}
         self.kpi = {"last": {}, "hist": {k: collections.deque(maxlen=HIST_SECONDS)
                                          for k in KPI_KEYS}}
@@ -222,42 +227,37 @@ def clear_alert(msg):
 # --------------------------------------------------------------------------
 
 def gpu_line(sample_fields, vals):
-    if len(vals) != len(sample_fields):
-        return None
-    row = dict(zip(sample_fields, vals))
-    out = {}
-    for k in ("name", "driver_version"):
-        out[k] = row.get(k)
-    for k in ("temperature.gpu", "utilization.gpu", "power.draw", "power.limit",
-              "memory.used", "memory.total", "clocks.sm", "clocks.mem", "fan.speed"):
-        v = parse_num(row.get(k))
-        if v is None:
-            return None
-        out[k] = v
-    gen = parse_num(row.get("pcie.link.gen.current"), 4)
-    wid = parse_num(row.get("pcie.link.width.current"), 16)
-    out["pcie"] = "PCIe %s x%s" % (int(gen or 4), int(wid or 16))
-    out["memory.used_gb"] = out["memory.used"] / 1024.0
-    out["memory.total_gb"] = out["memory.total"] / 1024.0
-    out["fan_rpm"] = int(out["fan.speed"]) if out["fan.speed"] not in (0.0, -1.0) else None
-    out["clock_sm_mhz"] = int(out["clocks.sm"])
-    out["clock_mem_mhz"] = int(out["clocks.mem"])
-    return out
+    return fleet.local_row(sample_fields, vals)
+
+
+def sync_legacy_gpu():
+    """Keep the old single-GPU field pointed at the primary fleet record."""
+    primary = fleet.primary_record(S.gpus)
+    S.gpu["present"] = primary is not None
+    S.gpu["last"] = primary.get("last") if primary else None
+    S.gpu["hist"] = primary["hist"] if primary else collections.deque(maxlen=HIST_SECONDS)
+
+
+def upsert_gpu(key, host, index, origin, source, row):
+    with lock:
+        fleet.update_record(S.gpus, key, host, index, origin, source, row)
+        sync_legacy_gpu()
+
+
+def mark_gpu_down(origin, source=None):
+    with lock:
+        fleet.mark_down(S.gpus, origin=origin, source=source)
+        sync_legacy_gpu()
 
 
 def gpu_thread():
-    fields = ["name", "driver_version", "temperature.gpu", "utilization.gpu",
-              "power.draw", "power.limit", "memory.used", "memory.total",
-              "clocks.sm", "clocks.mem", "fan.speed",
-              "pcie.link.gen.current", "pcie.link.width.current"]
+    fields = ["index"] + fleet.LOCAL_FIELDS
     while True:
         try:
             p = subprocess.Popen(GPU_CMD, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, text=True, bufsize=1)
         except OSError as e:
-            with lock:
-                S.gpu["present"] = False
-                S.gpu["last"] = None
+            mark_gpu_down("local")
             push_event("warn", "nvidia-smi unavailable: %s" % e)
             return  # no point retrying on this boot
         with lock:
@@ -269,21 +269,48 @@ def gpu_thread():
                 break
             if not line:
                 break
-            parts = [x.strip() for x in line.strip().split(",")]
-            if len(parts) < 8:
+            rows = fleet.local_lines(fields, [line], now())
+            if not rows:
+                continue
+            with lock:
+                for index, row in rows:
+                    fleet.update_record(S.gpus, "local:%d" % index, "local", index,
+                                        "local", "local", row)
+                sync_legacy_gpu()
+        p.wait()
+        mark_gpu_down("local")
+        time.sleep(2.0)  # it died: restart the long-lived poller
+
+
+def gpu_reporter_thread():
+    """Poll configured HTTP JSON reporters for remote GPU fleets."""
+    while True:
+        for url in GPU_REPORTERS:
+            source = fleet.reporter_source(url)
+            try:
+                payload = jget(url, timeout=PROBE_FAST)
+                rows = fleet.reporter_rows(payload, url, now())
+                if not rows:
+                    raise ValueError("reporter returned no GPU rows")
+            except Exception:
+                mark_gpu_down("reporter", source=source)
                 continue
             try:
-                row = gpu_line(fields, parts)
+                host = urllib.parse.urlsplit(url).hostname or "unknown"
             except Exception:
-                continue
-            if row is None:
-                continue
-            row["t"] = now()
+                host = "unknown"
             with lock:
-                S.gpu["last"] = row
-                S.gpu["hist"].append(row)
-        rc = p.wait()
-        time.sleep(2.0)  # it died: restart the long-lived poller
+                seen = set()
+                for index, row in rows:
+                    key = "remote:%s:%d" % (source, index)
+                    fleet.update_record(S.gpus, key, host, index, "reporter", source, row)
+                    seen.add(key)
+                for key, record in S.gpus.items():
+                    if (record.get("origin") == "reporter" and
+                            record.get("source") == source and key not in seen):
+                        record["up"] = False
+                sync_legacy_gpu()
+        time.sleep(5.0)
 
 
 # --------------------------------------------------------------------------
@@ -880,15 +907,24 @@ def gpu_processes():
     return procs
 
 
-def threshold_alerts(cfg, gpu, engines_, procs):
+def threshold_alerts(cfg, gpu, engines_, procs, gpu_rows=None):
     """{message: True} for every threshold crossed right now (pure: the thread holds and fires them)."""
     out = {}
-    if gpu:
-        if (gpu.get("temperature.gpu") or 0) > cfg["gpu_temp_c"]:
-            out["GPU temperature over %d °C" % cfg["gpu_temp_c"]] = True
-        tot = gpu.get("memory.total") or 0
-        if tot and 100.0 * (gpu.get("memory.used") or 0) / tot > cfg["vram_pct"]:
-            out["VRAM over %d%%" % cfg["vram_pct"]] = True
+    rows = gpu_rows if gpu_rows is not None else ([gpu] if gpu else [])
+    multiple = len(rows) > 1
+    for row in rows:
+        suffix = " %s" % row.get("name") if multiple and row.get("name") else ""
+        if (row.get("temperature.gpu") or 0) > cfg["gpu_temp_c"]:
+            out["GPU%s temperature over %d °C" % (suffix, cfg["gpu_temp_c"])] = True
+        tot = row.get("memory.total")
+        used = row.get("memory.used")
+        if tot is None and row.get("memory.total_gb") is not None:
+            tot = row["memory.total_gb"] * 1024
+        if used is None and row.get("memory.used_gb") is not None:
+            used = row["memory.used_gb"] * 1024
+        tot = tot or 0
+        if tot and 100.0 * (used or 0) / tot > cfg["vram_pct"]:
+            out["VRAM%s over %d%%" % (suffix, cfg["vram_pct"])] = True
     for e in engines_:
         if (e.get("queue") or 0) > cfg["queue"]:
             out["queue over %d on %s" % (cfg["queue"], e.get("label") or e.get("key"))] = True
@@ -941,9 +977,12 @@ def alerts_thread():
             procs, last_procs = gpu_processes(), t
         with lock:
             gpu = dict(S.gpu.get("last") or {})
+            gpu_rows = [dict(g["last"]) for g in S.gpus.values()
+                        if g.get("last") and g.get("up") is not False]
             engs = [dict(e) for e in S.engines.values()]
         idle_vram_pass(procs, t)
-        now_on = threshold_alerts(ALERTS, gpu, engs, procs)
+        now_on = threshold_alerts(ALERTS, gpu, engs, procs,
+                                  gpu_rows=gpu_rows or ([gpu] if gpu else []))
         for msg in now_on:
             since.setdefault(msg, t)
             if msg not in raised and t - since[msg] >= ALERTS["hold_s"]:
@@ -997,6 +1036,11 @@ def kpi_pass():
         reqs = [r for r in S.requests if (r.get("t") or 0) >= t15]
         engines = {k: dict(v) for k, v in S.engines.items()}
         gpu_last = S.gpu.get("last")
+        gpu_rows = [g["last"] for g in S.gpus.values()
+                    if g.get("last") and g.get("up") is not False]
+        if not gpu_rows and gpu_last:
+            gpu_rows = [gpu_last]
+        fleet_used, fleet_total, gpu_count = fleet.fleet_vram(gpu_rows)
         host_last = S.host.get("last")
 
         # tps: prefer engine decode rates, fall back to window estimate
@@ -1055,8 +1099,9 @@ def kpi_pass():
             "p95": round(pct(totals, 95) * 1000.0, 0) if totals else None,
             "ttft": round(1000.0 * sum(ttfts) / len(ttfts), 0) if ttfts else None,
             "tpot": tpot,
-            "vram": round(gpu_last["memory.used_gb"], 1) if gpu_last else None,
-            "vram_total": round(gpu_last["memory.total_gb"], 1) if gpu_last else None,
+            "vram": fleet_used,
+            "vram_total": fleet_total,
+            "gpu_count": gpu_count,
             "cache": cache_pct, "reingest": reingest, "mtp": mtp,
             "queue": queue,
             "tps_models": tps_models,
@@ -1097,8 +1142,10 @@ def snapshot():
         snap = {
             "t": now(),
             "collector": {
+                "version": VERSION,
                 "uptime_s": int(now() - S.t0),
                 "port": PORT,
+                "gpu_count": len(S.gpus),
                 "requests_buffered": len(S.requests),
             },
             "gpu": {
@@ -1112,6 +1159,7 @@ def snapshot():
                     "vram_gb": history_series(gpu["hist"], "memory.used_gb"),
                 } if gpu["hist"] else None,
             },
+            "gpus": fleet.serialize_records(S.gpus),
             "host": {
                 **{k: host.get(k) for k in
                    ("cpu_total_pct", "cpu_per_core", "ram_used_gb", "ram_total_gb",
@@ -1177,6 +1225,7 @@ def tick():
                      ("cpu_total_pct", "cpu_per_core", "ram_used_gb", "ram_total_gb",
                       "load", "uptime_s", "procs")},
             "kpi": kpi_hot,
+            "gpus": fleet.serialize_records(S.gpus, include_hist=False),
             "engines": {k: {
                 "up": e.get("up"), "latched": bool(e.get("latched")),
                 "queue": e.get("queue"), "rates": e.get("rates"),
@@ -1197,7 +1246,7 @@ def tick():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "speculum/1.0"
+    server_version = "speculum/2.0"
 
     def log_message(self, *a):
         pass
@@ -1508,7 +1557,7 @@ def start_scheduler(cfg):
 
 
 def main():
-    global PORT, HIST, LLAMA_SWAP, STRATA
+    global PORT, HIST, LLAMA_SWAP, STRATA, GPU_REPORTERS, GPU_LOCAL
     if sys.stdout is None:       # pythonw / no console: a print would crash
         sys.stdout = sys.stderr = open(os.devnull, "w")
     ap = argparse.ArgumentParser()
@@ -1520,14 +1569,18 @@ def main():
 
     try:
         cfg, cfg_src = spec_config.load(args.config)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError, TypeError) as exc:
         print("speculum: %s" % exc, file=sys.stderr)
         sys.exit(2)
     if args.port is not None:          # CLI wins over the config file
+        if not 1 <= args.port <= 65535:
+            ap.error("port must be between 1 and 65535")
         PORT = args.port
     elif cfg.get("server", {}).get("port"):
         PORT = int(cfg["server"]["port"])
     host = cfg.get("server", {}).get("host") or HOST
+    GPU_REPORTERS = list((cfg.get("gpu") or {}).get("reporters") or [])
+    GPU_LOCAL = bool((cfg.get("gpu") or {}).get("local", True))
     # Built-in threads can be moved off their stock ports too. NInfer follows
     # llama-swap's /running proxy, so it needs no separate port.
     LLAMA_SWAP = endpoint_url(cfg.get("llama_swap"), "http://127.0.0.1:9090")
@@ -1546,8 +1599,13 @@ def main():
 
     push_event("info", "collector up · port %d%s"
                % (PORT, " · config %s" % cfg_src if cfg_src else ""))
-    for fn in (gpu_thread, host_thread, llama_swap_poll, sse_relay,
-              logs_thread, strata_thread, kpi_thread):
+    threads = [host_thread, llama_swap_poll, sse_relay,
+               logs_thread, strata_thread, kpi_thread]
+    if GPU_LOCAL:
+        threads.insert(0, gpu_thread)
+    if GPU_REPORTERS:
+        threads.insert(1 if GPU_LOCAL else 0, gpu_reporter_thread)
+    for fn in threads:
         threading.Thread(target=fn, daemon=True).start()
     # NInfer backend poller starts once /running reports a proxy; run one
     # generic poller that follows the active NInfer entry.
@@ -1565,6 +1623,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        srv.server_close()
         HIST.close()                   # flush pending rows, close the db
 
 

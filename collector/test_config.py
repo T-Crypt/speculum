@@ -50,5 +50,26 @@ class TestLoadToml(unittest.TestCase):
         self.assertEqual(cfg["strata"]["url"], "http://127.0.0.1:8090")
 
 
+class TestFleetConfig(unittest.TestCase):
+    def _load(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "speculum.toml"
+            p.write_text(text, encoding="utf-8")
+            return config.load(str(p))[0]
+
+    def test_gpu_reporters_and_local_switch(self):
+        cfg = self._load('[gpu]\nlocal = false\nreporters = ["http://gpu.example:9110/gpu"]\n')
+        self.assertFalse(cfg["gpu"]["local"])
+        self.assertEqual(cfg["gpu"]["reporters"], ["http://gpu.example:9110/gpu"])
+
+    def test_invalid_reporter_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._load('[gpu]\nreporters = ["file:///tmp/gpu.json"]\n')
+
+    def test_invalid_port_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._load('[server]\nport = 70000\n')
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,6 +4,7 @@ kpi_pass emits so the UI can name the model behind the decode rate."""
 
 import unittest
 
+import fleet
 import speculum
 
 
@@ -13,7 +14,10 @@ def _reset_kpi_state():
     S._swap_models = []
     S.strata["models"] = []
     S.requests.clear()
+    S.gpus.clear()
     S.gpu["last"] = None
+    S.gpu["hist"].clear()
+    S.gpu["present"] = None
     S.host["last"] = None
 
 
@@ -99,6 +103,46 @@ class TestBuiltinEndpoints(unittest.TestCase):
             speculum.endpoint_url({"host": "gpu.lan"},
                                   "http://127.0.0.1:8080"),
             "http://gpu.lan:8080")
+
+
+class TestFleetContract(unittest.TestCase):
+    def setUp(self):
+        _reset_kpi_state()
+
+    def _add_gpu(self, key, index, used, total):
+        row = {"name": key, "temperature.gpu": 60 + index,
+               "utilization.gpu": 70 + index, "power.draw": 200 + index,
+               "memory.used_gb": used, "memory.total_gb": total,
+               "memory.used": used * 1024, "memory.total": total * 1024,
+               "t": 100 + index}
+        fleet.update_record(speculum.S.gpus, key, "local", index, "local", "local", row)
+        speculum.sync_legacy_gpu()
+
+    def test_snapshot_and_tick_expose_each_gpu(self):
+        self._add_gpu("local:0", 0, 2, 24)
+        self._add_gpu("local:1", 1, 3, 48)
+        snap = speculum.snapshot()
+        self.assertEqual(snap["collector"]["version"], "2.0")
+        self.assertEqual(snap["collector"]["gpu_count"], 2)
+        self.assertEqual(len(snap["gpus"]), 2)
+        self.assertEqual(snap["gpus"][0]["last"]["memory.used_gb"], 2)
+        self.assertEqual(snap["gpus"][1]["hist"]["vram_gb"], [3])
+        tick = speculum.tick()
+        self.assertEqual(len(tick["gpus"]), 2)
+        self.assertNotIn("hist", tick["gpus"][0])
+
+    def test_kpi_vram_is_the_fleet_total(self):
+        self._add_gpu("local:0", 0, 2, 24)
+        self._add_gpu("local:1", 1, 3, 48)
+        speculum.kpi_pass()
+        self.assertEqual(speculum.S.kpi["last"]["vram"], 5.0)
+        self.assertEqual(speculum.S.kpi["last"]["vram_total"], 72.0)
+        self.assertEqual(speculum.S.kpi["last"]["gpu_count"], 2)
+        speculum.S.gpus["local:1"]["up"] = False
+        speculum.kpi_pass()
+        self.assertEqual(speculum.S.kpi["last"]["vram"], 2.0)
+        self.assertEqual(speculum.S.kpi["last"]["vram_total"], 24.0)
+        self.assertEqual(speculum.S.kpi["last"]["gpu_count"], 1)
 
 
 if __name__ == "__main__":
