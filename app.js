@@ -28,7 +28,8 @@ const state = {
   mode: 'boot',       // boot | live | offline | demo
   feed: '—',          // sse | poll | sim | —
   paused: false,
-  gpu: null,          // {name, driver, temp, util, power, powerLimit, vram, vramTotal, clockSm, clockMem, fan, pcie}
+  gpu: null,          // legacy primary GPU, kept for older payload consumers
+  gpus: [],           // independent device records with their own last and hist
   host: null,         // {cpu, perCore[], ramUsed, ramTotal, load[], uptime, procs[]}
   kpi: {},            // tps rpm p95 ttft tpot vram cache reingest mtp queue (ms for p95/ttft/tpot, GB for vram, % for cache/reingest/mtp) + tps_models[] (model(s) behind the decode rate)
   kpiHist: {},        // key -> 1 Hz series
@@ -90,7 +91,7 @@ const KPI_SPECS = {
   cache:    { label: 'Cache hit',      unit: '%',     fmt: v => v.toFixed(1), diff: d => d.toFixed(1) + 'pt' },
   reingest: { label: 'Re-ingest tax',  unit: '%',     fmt: v => v.toFixed(1), diff: d => d.toFixed(1) + 'pt' },
   mtp:      { label: 'MTP accept',     unit: '%',     fmt: v => v.toFixed(1), diff: d => d.toFixed(1) + 'pt' },
-  vram:     { label: 'VRAM',           unit: 'GB',    fmt: v => v.toFixed(1), diff: d => d.toFixed(1) },
+  vram:     { label: 'Fleet VRAM',     unit: 'GB',    fmt: v => v.toFixed(1), diff: d => d.toFixed(1) },
 };
 /* latency KPIs read 0 (or null) when the engine is idle — no requests to
    measure — which must display as a muted "—", never cross a "low" threshold
@@ -122,20 +123,70 @@ function pushHist(arr, v, cap = HIST_CAP) {
 function normGpu(g) {
   if (!g) return null;
   const num = v => { const x = parseFloat(v); return isFinite(x) ? x : null; };
+  const powerLimit = num(g['power.limit']);
   return {
     name: g.name || '—',
     driver: g.driver_version || '—',
     temp: num(g['temperature.gpu']),
     util: num(g['utilization.gpu']),
     power: num(g['power.draw']),
-    powerLimit: num(g['power.limit']) || 450,
+    powerLimit: powerLimit > 0 ? powerLimit : null,
     vram: num(g['memory.used_gb']),
     vramTotal: num(g['memory.total_gb']),
+    t: num(g.t),
     clockSm: num(g.clock_sm_mhz != null ? g.clock_sm_mhz : g['clocks.sm']),
     clockMem: num(g.clock_mem_mhz != null ? g.clock_mem_mhz : g['clocks.mem']),
     fan: num(g.fan_rpm != null ? g.fan_rpm : g['fan.speed']) || null,
     pcie: g.pcie || '—',
   };
+}
+function emptyGpuHist() {
+  return { t: [], temp: [], util: [], power: [], vram: [] };
+}
+function normGpuHist(h) {
+  return h ? {
+    t: [...(h.t || [])], temp: [...(h.temp || [])], util: [...(h.util || [])],
+    power: [...(h.power || [])], vram: [...(h.vram_gb || h.vram || [])],
+  } : emptyGpuHist();
+}
+function normGpuRecord(g) {
+  if (!g) return null;
+  const last = normGpu(g.last || g);
+  return {
+    key: g.key || `gpu:${g.host || 'local'}:${g.index ?? 0}`,
+    host: g.host || 'local', index: g.index ?? 0,
+    name: g.name || (last && last.name) || 'GPU', driver: g.driver_version || (last && last.driver) || '—',
+    origin: g.origin || 'local', up: g.up,
+    last, hist: normGpuHist(g.hist),
+  };
+}
+function normGpus(list, legacy) {
+  if (Array.isArray(list) && list.length) {
+    return list.map(normGpuRecord).filter(Boolean);
+  }
+  if (legacy && legacy.last) {
+    const g = normGpu(legacy.last);
+    return [{ key: 'legacy:0', host: 'local', index: 0, name: g.name, driver: g.driver,
+      origin: 'local', up: legacy.present !== false, last: g, hist: normGpuHist(legacy.hist) }];
+  }
+  return [];
+}
+function pushGpuHist(arr, value) {
+  if (!Array.isArray(arr)) return;
+  arr.push(value == null ? null : value);
+  if (arr.length > HIST_CAP) arr.splice(0, arr.length - HIST_CAP);
+}
+function pushGpuSample(record) {
+  const g = record && record.last;
+  if (!g) return;
+  const t = g.t || Date.now() / 1000;
+  const hist = record.hist || (record.hist = emptyGpuHist());
+  if (hist.t.length && hist.t[hist.t.length - 1] >= t) return;
+  pushGpuHist(hist.t, t);
+  pushGpuHist(hist.temp, g.temp);
+  pushGpuHist(hist.util, g.util);
+  pushGpuHist(hist.power, g.power);
+  pushGpuHist(hist.vram, g.vram);
 }
 function normHost(h) {
   if (!h) return null;
@@ -167,6 +218,7 @@ function fetchHistory(range) {
 
 function applySnapshot(s) {
   state.gpu = normGpu(s.gpu && s.gpu.last);
+  state.gpus = normGpus(s.gpus, s.gpu);
   state.host = normHost(s.host);
   state.kpi = { ...(s.kpi && s.kpi.last) };
   state.kpiHist = {};
@@ -190,6 +242,31 @@ function applySnapshot(s) {
 
 function applyTick(d) {
   if (d.gpu !== undefined) state.gpu = normGpu(d.gpu);
+  if (d.gpus !== undefined) {
+    const next = [];
+    for (const g of d.gpus || []) {
+      const old = state.gpus.find(x => x.key === g.key);
+      const record = old || normGpuRecord(g);
+      if (!record) continue;
+      record.name = g.name || record.name;
+      record.driver = g.driver_version || record.driver;
+      record.host = g.host || record.host;
+      record.index = g.index ?? record.index;
+      record.origin = g.origin || record.origin;
+      record.up = g.up;
+      if (g.last) {
+        record.last = normGpu(g.last);
+        pushGpuSample(record);
+      }
+      next.push(record);
+    }
+    state.gpus = next;
+  } else if (d.gpu !== undefined && state.gpu) {
+    if (!state.gpus.length) state.gpus = normGpus(null, { present: true, last: d.gpu });
+    const primary = state.gpus[0];
+    primary.last = state.gpu;
+    pushGpuSample(primary);
+  }
   if (d.host !== undefined) state.host = normHost(d.host);
   for (const k of KPI_KEYS) {
     state.kpi[k] = d.kpi ? d.kpi[k] : state.kpi[k];
@@ -357,6 +434,9 @@ function initDemo() {
     gpu: { name: 'RTX 4090 (sim)', driver: '615.71.09 (sim)', temp: 61, util: 74,
            power: 268, powerLimit: 450, vram: 18.4, vramTotal: 24,
            clockSm: 1725, clockMem: 10251, fan: 1480, pcie: 'PCIe 4 x16' },
+    gpuB: { name: 'GPU B (sim)', driver: 'remote reporter (sim)', temp: 55, util: 48,
+            power: 180, powerLimit: 300, vram: 9.2, vramTotal: 16,
+            clockSm: 1500, clockMem: 8000, fan: 1200, pcie: 'PCIe 4 x16' },
     host: { cpu: 38, perCore: Array(8).fill(0).map(() => 20 + rand() * 40),
             ramUsed: 18.9, ramTotal: 32.5, load: [2.1, 2.4, 2.6], uptime: 41 * 3600,
             procs: [{ name: 'sim-engine', pid: 1, rss_gb: 12.3, cmd: 'simulated' }] },
@@ -365,6 +445,14 @@ function initDemo() {
               sessions: [], counters: { generated: 0, prompt: 0, cache: 0 } },
     reqId: 0,
   };
+  demo.gpus = [
+    { key: 'local:0', host: 'local', index: 0, name: demo.gpu.name, driver: demo.gpu.driver,
+      origin: 'local', up: true, last: demo.gpu, hist: emptyGpuHist() },
+    { key: 'remote:gpu-2:0', host: 'gpu-2', index: 0, name: demo.gpuB.name, driver: demo.gpuB.driver,
+      origin: 'reporter', up: true, last: demo.gpuB, hist: emptyGpuHist() },
+  ];
+  state.gpus = demo.gpus;
+  state.gpu = { ...demo.gpu };
   state.strata = { up: true, models: [] };
   for (let i = 0; i < 9; i++) {
     const m = DEMO_MODELS[i % DEMO_MODELS.length];
@@ -397,14 +485,23 @@ function demoStep() {
   d.tpot = Math.max(8, drift(d.tpot, 18, 46, load));
   d.queue = Math.max(0, drift(d.queue, 0, 14, load * 0.7));
   d.cache = Math.min(96, Math.max(20, drift(d.cache, 45, 82, 0.6 + rand() * 0.3)));
-  d.gpu.util = Math.min(100, Math.max(0, drift(d.gpu.util, 30, 99, load)));
-  d.gpu.power = Math.max(60, drift(d.gpu.power, 120, 380, load));
-  d.gpu.temp = Math.max(34, drift(d.gpu.temp, 42, 86, load * 0.9));
-  d.gpu.fan = Math.max(400, drift(d.gpu.fan, 700, 2600, load));
-  d.gpu.vram = Math.min(d.gpu.vramTotal, Math.max(6, drift(d.gpu.vram, 12, 23.5, 0.55 + rand() * 0.3)));
+  const stepGpu = (g, offset) => {
+    g.util = Math.min(100, Math.max(0, drift(g.util, 30 + offset * 5, 99, load)));
+    g.power = Math.max(60, drift(g.power, 120 + offset * 20, 380, load));
+    g.temp = Math.max(34, drift(g.temp, 42 + offset * 3, 86, load * 0.9));
+    g.fan = Math.max(400, drift(g.fan, 700, 2600, load));
+    g.vram = Math.min(g.vramTotal, Math.max(6, drift(g.vram, 12, 23.5, 0.55 + rand() * 0.3)));
+    g.t = (g.t || Date.now() / 1000) + 1;
+  };
+  stepGpu(d.gpu, 0);
+  stepGpu(d.gpuB, 1);
+  d.gpus[0].last = d.gpu;
+  d.gpus[1].last = d.gpuB;
+  state.gpu = { ...d.gpu };
+  state.gpus = d.gpus;
+  for (const g of state.gpus) pushGpuSample(g);
   d.host.cpu = Math.max(2, drift(d.host.cpu, 10, 95, load));
   d.host.uptime += 1;
-  state.gpu = { ...d.gpu };
   state.host = { ...d.host, perCore: d.host.perCore.map(v => Math.max(0, Math.min(100, v + (rand() - 0.5) * 14))) };
   if (rand() < 0.004) {                                  // rare model swap, like llama-swap
     const others = DEMO_MODELS.filter(m => m.label !== d.model);
@@ -412,7 +509,8 @@ function demoStep() {
   }
   state.kpi = {
     tps: d.tps, rpm: d.rpm, p95: d.p95, ttft: d.ttft, tpot: d.tpot,
-    vram: d.gpu.vram, cache: d.cache, reingest: Math.max(0, 100 - d.cache),
+    vram: d.gpu.vram + d.gpuB.vram, vram_total: d.gpu.vramTotal + d.gpuB.vramTotal,
+    cache: d.cache, reingest: Math.max(0, 100 - d.cache),
     mtp: 71 + (rand() - 0.5) * 8, queue: d.queue,
     tps_models: [d.model],
   };
@@ -461,6 +559,9 @@ const ui = {
   theme: prefs.theme,
   motion: prefs.reduceMotion,
   ripple: prefs.ripple,
+  chartStyle: prefs.chartStyle,
+  charts: prefs.charts,
+  layout: prefs.layout,
   /* ?view=basic|advanced overrides the stored choice for this page (bookmarkable), without saving it */
   view: ['basic', 'advanced'].includes(new URLSearchParams(location.search).get('view'))
     ? new URLSearchParams(location.search).get('view') : prefs.view,   // 'basic' | 'advanced'
@@ -470,6 +571,11 @@ const ui = {
 function applyTheme() {
   root.dataset.theme = ui.theme;
   invalidateStyleCache();
+}
+function applyVisuals() {
+  root.dataset.chartStyle = ui.chartStyle;
+  root.dataset.charts = ui.charts;
+  root.dataset.layout = ui.layout;
 }
 function applyMotion() {
   if (ui.motion === 'on') root.dataset.motion = 'reduced';
@@ -520,9 +626,21 @@ function buildTopbar() {
       Segmented([{ value: 'off', label: 'Off' }, { value: 'on', label: 'On' }], ui.ripple, v => {
         ui.ripple = v; prefs.ripple = v; applyRippleSetting();
       })),
+    settingsRow('Sparkline style', 'line or bar metric visuals',
+      Segmented([{ value: 'lines', label: 'Lines' }, { value: 'bars', label: 'Bars' }], ui.chartStyle, v => {
+        ui.chartStyle = v; prefs.chartStyle = v; applyVisuals();
+      })),
+    settingsRow('Charts', 'show or hide metric visuals',
+      Segmented([{ value: 'on', label: 'On' }, { value: 'off', label: 'Off' }], ui.charts, v => {
+        ui.charts = v; prefs.charts = v; applyVisuals();
+      })),
+    settingsRow('Layout', 'standard or compact deck',
+      Segmented([{ value: 'standard', label: 'Standard' }, { value: 'compact', label: 'Compact' }], ui.layout, v => {
+        ui.layout = v; prefs.layout = v; applyVisuals();
+      })),
   ]);
   bar.append(
-    el('div', { class: 'brand' }, el('b', {}, 'Speculum'), el('span', {}, 'local LLM runtime')),
+    el('div', { class: 'brand' }, el('b', {}, 'Speculum'), el('span', {}, 'LLM fleet monitor')),
     el('span', { class: 'spacer' }),
     el('div', { class: 'cluster' },
       pill,
@@ -547,7 +665,9 @@ function renderTopbar() {
   ui.pill.setAttribute('data-state', o.state);
   ui.pill.setAttribute('aria-label', 'Overall state: ' + o.word + (state.alerts.length ? ` — ${state.alerts[0]}` : ''));
   ui.pillLabel.textContent = o.word;
-  ui.tb.gpu.textContent = state.gpu ? state.gpu.name : 'no GPU';
+  const gpuCount = state.gpus.length;
+  ui.tb.gpu.textContent = gpuCount > 1 ? `${gpuCount} GPUs` : (state.gpu ? state.gpu.name : 'no GPU');
+  ui.tb.gpu.title = state.gpus.map(g => `${g.host} ${g.index} · ${g.name}`).join('\n');
   ui.tb.driver.textContent = state.gpu ? state.gpu.driver : '—';
   ui.tb.uptime.textContent = state.host ? upStr(state.host.uptime) : '—';
   ui.tb.feed.textContent = state.feed;
@@ -640,7 +760,7 @@ function buildKpi() {
       const prev = histPrev15m(st.kpiHist && st.kpiHist[k]);
       stt.delta.textContent = has ? (deltaText(v, prev, spec.diff, 'vs 15m') || '') : '';
       paintSpark(stt.spark, (st.kpiHist && st.kpiHist[k]) || [],
-        seriesColor((KPI_TONE[k] || 1) - 1));
+        seriesColor((KPI_TONE[k] || 1) - 1), ui.chartStyle);
       if (k === 'tps' && stt._model) {
         const ms = (st.kpi && st.kpi.tps_models) || [];
         const label = ms.length === 1 ? ms[0] : ms.join(' + ');
@@ -990,13 +1110,19 @@ function buildThroughput() {
 /* four meters (static fractions, built once, updated via Meter.set) + two
    key/value readout columns. n/a styling wherever a source is missing. */
 function buildGpu() {
-  const p = makePanel('p-gpu', 'GPU & host', 'no data yet');
+  const p = makePanel('p-gpu', 'GPU fleet', 'per device · fleet capacity');
   const hintEl = [...p.head.children].find(c => c.className === 'panel-hint');
-  const mTemp = Meter({ label: 'Temp', value: null, max: 100, unit: '°C',
-    ticks: [{ at: 0.8, status: 'warn' }, { at: 0.9, status: 'crit' }] });
-  const mUtil = Meter({ label: 'Util', value: null, max: 100, unit: '%' });
-  const mPow  = Meter({ label: 'Power', value: null, unit: 'W' });
-  const mVram = Meter({ label: 'VRAM', value: null, unit: 'GB' });
+  const summary = el('div', { class: 'gpu-summary' });
+  const summaryValue = label => {
+    const value = el('b', {}, '—');
+    summary.append(el('div', { class: 'gpu-summary-item' }, el('span', {}, label), value));
+    return value;
+  };
+  const sDevices = summaryValue('Devices');
+  const sUsed = summaryValue('VRAM used');
+  const sTotal = summaryValue('VRAM total');
+  const grid = el('div', { class: 'gpu-grid' });
+  const empty = EmptyState('No GPU data');
   const col = (title, rows) => {
     const c = el('div', { class: 'readout-col' });
     c.append(el('h3', {}, title));
@@ -1008,14 +1134,12 @@ function buildGpu() {
     const r = el('div', { class: 'readout' }, el('span', {}, label), b);
     return { el: r, val: b };
   };
-  const rSm = kv('SM clock'), rMem = kv('Mem clock'), rFan = kv('Fan'),
-        rPwLim = kv('Power limit'), rPcie = kv('Link');
   const rCpu = kv('CPU'), rRam = kv('RAM'), rLoad = kv('Load 1/5/15'),
         rProc1 = kv('Top process'), rProc2 = kv('2nd process');
-  p.body.append(mTemp.el, mUtil.el, mPow.el, mVram.el,
-    el('div', { class: 'readout-grid' },
-      col('Device', [rSm, rMem, rFan, rPwLim, rPcie]),
-      col('Host', [rCpu, rRam, rLoad, rProc1, rProc2])));
+  const hostReadouts = el('div', { class: 'readout-grid' },
+    col('Host', [rCpu, rRam, rLoad, rProc1, rProc2]));
+  p.body.append(summary, grid, empty, hostReadouts);
+  const cards = new Map();
   const setR = (ref, val, fmt) => {
     const bad = val == null || (typeof val === 'number' && !isFinite(val));
     if (bad) {
@@ -1024,25 +1148,73 @@ function buildGpu() {
       ref.val.textContent = fmt(val); ref.val.classList.remove('na');
     }
   };
+  function makeCard(g) {
+    const card = el('article', { class: 'gpu-card' });
+    const name = el('b', { class: 'gpu-name' }, g.name || 'GPU');
+    const location = el('span', { class: 'gpu-location' }, '');
+    const stateWord = el('span', { class: 'gpu-state' }, 'online');
+    const head = el('div', { class: 'gpu-card-head' },
+      el('div', {}, name, location), stateWord);
+    const temp = Meter({ label: 'Temp', value: null, max: 100, unit: '°C',
+      ticks: [{ at: 0.8, status: 'warn' }, { at: 0.9, status: 'crit' }] });
+    const util = Meter({ label: 'Util', value: null, max: 100, unit: '%' });
+    const power = Meter({ label: 'Power', value: null, unit: 'W' });
+    const vram = Meter({ label: 'VRAM', value: null, unit: 'GB' });
+    const spark = sparkCanvas('gpu-spark', `${g.name || 'GPU'} utilization trend`);
+    const detail = el('div', { class: 'gpu-detail' }, 'no device detail');
+    card.append(head, spark, temp.el, util.el, power.el, vram.el, detail);
+    return { el: card, name, location, stateWord, temp, util, power, vram, spark, detail };
+  }
   p.render = st => {
-    const g = st.gpu, ho = st.host;
-    if (hintEl) hintEl.textContent = g ? `${g.name} · ${g.driver}` : 'no GPU data';
-    mTemp.set(g ? g.temp : null, 100, g ? kpiStatus('temp', g.temp) : null);
-    mUtil.set(g ? g.util : null, 100);
-    mPow.set(g ? g.power : null, g ? g.powerLimit : null);
-    mVram.set(g ? g.vram : null, g ? g.vramTotal : null,
-      g && g.vram != null && g.vramTotal ? kpiStatus('vram', g.vram, { total: g.vramTotal }) : null);
-    setR(rSm, g && g.clockSm, v => Math.round(v) + ' MHz');
-    setR(rMem, g && g.clockMem, v => Math.round(v) + ' MHz');
-    setR(rFan, g && g.fan, v => Math.round(v) + ' RPM');
-    setR(rPwLim, g && g.powerLimit, v => Math.round(v) + ' W');
-    setR(rPcie, g && g.pcie !== '—' ? g.pcie : null, v => v);
+    let list = st.gpus || [];
+    if (!list.length && st.gpu) {
+      list = [{ key: 'legacy:0', host: 'local', index: 0, name: st.gpu.name,
+        driver: st.gpu.driver, origin: 'local', up: true, last: st.gpu, hist: emptyGpuHist() }];
+    }
+    const seen = new Set();
+    for (const g of list) {
+      seen.add(g.key);
+      let c = cards.get(g.key);
+      if (!c) {
+        c = makeCard(g);
+        cards.set(g.key, c);
+      }
+      const last = g.last || {};
+      c.name.textContent = g.name || (last.name || 'GPU');
+      c.location.textContent = `${g.host || 'local'} · GPU ${g.index ?? 0}${g.origin === 'reporter' ? ' · remote' : ''}`;
+      c.stateWord.textContent = g.up === false ? 'down' : 'online';
+      c.stateWord.dataset.status = g.up === false ? 'crit' : 'ok';
+      c.temp.set(last.temp, 100, kpiStatus('temp', last.temp));
+      c.util.set(last.util, 100);
+      c.power.set(last.power, last.powerLimit);
+      c.vram.set(last.vram, last.vramTotal,
+        last.vram != null && last.vramTotal ? kpiStatus('vram', last.vram, { total: last.vramTotal }) : null);
+      const details = [
+        last.clockSm != null ? `SM ${Math.round(last.clockSm)} MHz` : null,
+        last.clockMem != null ? `Mem ${Math.round(last.clockMem)} MHz` : null,
+        last.fan != null ? `Fan ${Math.round(last.fan)} RPM` : null,
+        last.pcie && last.pcie !== '—' ? last.pcie : null,
+      ].filter(Boolean);
+      c.detail.textContent = details.length ? details.join(' · ') : 'no device detail';
+      paintSpark(c.spark, (g.hist && g.hist.util) || [], seriesColor(cards.size - 1), ui.chartStyle);
+    }
+    for (const [key, c] of cards) {
+      if (!seen.has(key)) cards.delete(key);
+    }
+    grid.replaceChildren(...list.map(g => cards.get(g.key).el));
+    empty.hidden = list.length > 0;
+    sDevices.textContent = String(list.length);
+    sUsed.textContent = st.kpi && st.kpi.vram != null ? fmtNum(st.kpi.vram, 1) + ' GB' : '—';
+    sTotal.textContent = st.kpi && st.kpi.vram_total != null ? fmtNum(st.kpi.vram_total, 1) + ' GB' : '—';
+    if (hintEl) hintEl.textContent = list.length ? `${list.length} device${list.length === 1 ? '' : 's'} · live metrics` : 'no GPU data';
+    const ho = st.host;
     setR(rCpu, ho && ho.cpu, v => fmtNum(v, 1) + '%');
     setR(rRam, ho && ho.ramUsed, v => `${fmtNum(v, 1)} / ${fmtNum(ho.ramTotal, 1)} GB`);
     setR(rLoad, ho && ho.load && ho.load.length ? ho.load.join('/') : null, v => v);
     const procs = (ho && ho.procs) || [];
     setR(rProc1, procs[0], pr => `${pr.name || pr.cmd || '?'} · ${fmtNum(pr.rss_gb, 1)} GB`);
     setR(rProc2, procs[1], pr => `${pr.name || pr.cmd || '?'} · ${fmtNum(pr.rss_gb, 1)} GB`);
+    return list.length + ':' + list.map(g => g.last && g.last.util).join(',');
   };
 }
 
@@ -1432,7 +1604,7 @@ function buildEngines() {
     const reg = buildEngineRegistry(st.engines);
     for (const [key, c] of cards) {
       if (!reg.byKey.has(key)) continue;
-      paintSpark(c.spark, emaSmooth(st.engHist[key] || []).slice(-600), seriesColor(reg.byKey.get(key).colorIndex));
+      paintSpark(c.spark, emaSmooth(st.engHist[key] || []).slice(-600), seriesColor(reg.byKey.get(key).colorIndex), ui.chartStyle);
     }
     return null;
   };
@@ -1546,6 +1718,37 @@ function buildPool() {
       return cell;
     }));
     return items.length + ':' + items.reduce((a, b) => a + Math.round(b.pct), 0);
+  };
+}
+
+/* --- Raw snapshot ------------------------------------------------------------- */
+/* The raw panel reads GET /api/snapshot directly. It does not serialize the
+   normalized paint state, so the JSON shown here is the collector's actual data. */
+function buildRaw() {
+  const p = makePanel('p-raw', 'Raw snapshot', 'GET /api/snapshot', { flush: true });
+  const pre = el('pre', { class: 'raw-json' }, 'loading…');
+  const note = el('p', { class: 'raw-note' }, 'waiting for the collector');
+  const refresh = el('button', { type: 'button', class: 'chip' }, 'Refresh');
+  let rawText = '', at = 0, fetching = false;
+  function show(text, message) {
+    if (text !== rawText) { rawText = text; pre.textContent = text; }
+    note.textContent = message;
+  }
+  function poll() {
+    if (DEMO || fetching || Date.now() - at < 5000) return;
+    fetching = true; at = Date.now();
+    fetchSnap().then(data => {
+      show(JSON.stringify(data, null, 2), 'live collector JSON · refreshes every 5 s');
+    }).catch(() => {
+      show(pre.textContent, 'raw snapshot unavailable');
+    }).finally(() => { fetching = false; });
+  }
+  refresh.addEventListener('click', () => { at = 0; poll(); });
+  p.body.append(el('div', { class: 'raw-tools' }, refresh), note, pre);
+  p.render = st => {
+    if (DEMO) show(JSON.stringify(st, null, 2), 'seeded demo state JSON');
+    else poll();
+    return rawText.length;
   };
 }
 
@@ -1789,6 +1992,7 @@ addEventListener('keydown', e => {
 
 /* --- run --------------------------------------------------------------------------- */
 applyTheme();
+applyVisuals();
 applyMotion();
 applyRippleSetting();
 applyView();      // class on #deck before first paint; panels get the flag at registration
@@ -1800,6 +2004,7 @@ buildLedger();
 buildContext();
 buildTimeline();
 buildStorage();
+buildRaw();
 buildRequests();
 buildLeaderboard();
 buildEngines();

@@ -3,8 +3,15 @@
 # with none, Speculum probes localhost and shows what it finds.
 
 [server]
-host = "127.0.0.1"
+host = "127.0.0.1"       # loopback is the safe default
 port = 8792
+
+[gpu]
+local = true             # read local GPUs through one nvidia-smi process
+# Explicit HTTP JSON reporters for remote GPUs. Replace this example URL.
+# Each reporter returns {"gpus": [...]} and may use temp_c, util_pct,
+# mem_used_mib, and mem_total_mib field names.
+# reporters = ["http://gpu-reporter.example.com/gpu"]
 
 [discovery]
 enabled = true              # probe the default ports on localhost

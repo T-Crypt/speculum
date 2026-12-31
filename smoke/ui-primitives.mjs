@@ -52,7 +52,7 @@ class FakeEl {
   getContext() {
     return {
       setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
-      closePath() {}, stroke() {}, fill() {}, fillText() {},
+      closePath() {}, stroke() {}, fill() {}, fillText() {}, fillRect() {},
       fillStyle: '', strokeStyle: '', font: '', textAlign: '',
       lineWidth: 1, lineJoin: '', globalAlpha: 1,
     };
@@ -133,7 +133,8 @@ const c = ui.sparkCanvas('', 'throughput');
 ok(c.className === 'sparkline' && c.getAttribute('aria-label') === 'throughput', 'sparkCanvas markup');
 ui.paintSpark(c, [1, 2, 3, null, 5, 6], '#4C8DFF');
 ui.paintSpark(c, [], '#4C8DFF'); // empty-state path
-ok(true, 'paintSpark executes (draw + empty paths)');
+ui.paintSpark(c, [1, 2, 3, null, 5, 6], '#4C8DFF', 'bars');
+ok(true, 'paintSpark executes (line, bar, and empty paths)');
 
 /* --- Badge / StatusPill ------------------------------------------------------------ */
 const b = ui.Badge({ status: 'ok', label: 'Running', swatch: '#4C8DFF' });

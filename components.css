@@ -53,8 +53,8 @@
   font-family: var(--font-display);
   font-size: var(--fs-title);
   font-weight: var(--fw-title);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-transform: none;
   color: var(--text-1);
 }
 .panel-hint {
@@ -105,8 +105,8 @@
 .stat-label {
   font-size: var(--fs-meta);
   font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-transform: none;
   color: var(--text-3);
   white-space: nowrap;
   overflow: hidden;
@@ -207,6 +207,75 @@
 
 /* --- Sparkline (canvas sized by the render layer) ----------------------------- */
 .sparkline { display: block; width: 100%; }
+
+/* --- GPU fleet ---------------------------------------------------------------- */
+.gpu-summary { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+.gpu-summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 110px;
+}
+.gpu-summary-item span {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+.gpu-summary-item b {
+  font-family: var(--font-mono);
+  font-size: var(--fs-label);
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+.gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--sp-3);
+}
+.gpu-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  min-width: 0;
+}
+.gpu-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.gpu-name { color: var(--text-1); font-size: var(--fs-label); }
+.gpu-location { display: block; color: var(--text-3); font-size: var(--fs-meta); margin-top: 2px; }
+.gpu-state {
+  font-size: var(--fs-meta);
+  color: var(--ok);
+  white-space: nowrap;
+}
+.gpu-state[data-status="crit"] { color: var(--crit); }
+.gpu-spark { height: 36px; }
+.gpu-detail { color: var(--text-3); font-size: var(--fs-meta); line-height: 1.5; }
+
+/* --- raw JSON ----------------------------------------------------------------- */
+.raw-tools { display: flex; justify-content: flex-end; }
+.raw-note { margin: 0; color: var(--text-3); font-size: var(--fs-meta); }
+.raw-json {
+  margin: 0;
+  max-height: 420px;
+  overflow: auto;
+  padding: var(--sp-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* --- Badge ---------------------------------------------------------------------- */
 .badge {

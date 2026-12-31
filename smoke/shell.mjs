@@ -93,6 +93,7 @@ for (const [id, cls] of Object.entries({
   'p-context': 'g-context', 'p-ledger': 'g-ledger', 'p-requests': 'g-requests',
   'p-engines': 'g-engines', 'p-events': 'g-events', 'p-pool': 'g-pool',
   'p-timeline': 'g-timeline', 'p-storage': 'g-storage', 'p-leader': 'g-leader',
+  'p-raw': 'g-raw'
 })) {
   const n = new FakeEl(id === 'deck' ? 'main' : id === 'foot' ? 'footer' : 'section');
   n.setAttribute('id', id);
@@ -309,7 +310,7 @@ ok(docById.get('deck').className.includes('view-advanced') &&
    localStorage.getItem('speculum.ui.view') === 'advanced', 'Advanced applies to #deck + persists');
 const menuEl = cluster.children[6];
 ok(menuEl.className === 'menu' && menuEl.children[1].hidden === true, 'Settings menu present, closed');
-ok(menuEl.children[1].children.length === 3, 'Settings menu: theme, motion, ripple rows');
+ok(menuEl.children[1].children.length === 6, 'Settings menu: theme, motion, ripple, chart style, charts, layout rows');
 ok(menuEl.children[0].getAttribute('aria-haspopup') === 'menu', 'Menu button a11y');
 menuEl.children[0]._listeners.click[0]();
 ok(menuEl.children[1].hidden === false, 'Menu opens on click');
@@ -330,18 +331,27 @@ motBtns[1]._listeners.click[0]();
 ok(root.getAttribute('data-ripple') == null, 'Reduce motion forces ripple off');
 ok(root.dataset.motion === 'reduced', 'data-motion=reduced set');
 ok(store.get('speculum.ui.motion') === 'on', 'Motion choice persisted');
+const chartStyleBtns = rows[3].children[1].children;
+chartStyleBtns[1]._listeners.click[0]();
+ok(root.dataset.chartStyle === 'bars' && store.get('speculum.ui.chartStyle') === 'bars', 'Bar sparklines apply + persist');
+const chartsBtns = rows[4].children[1].children;
+chartsBtns[1]._listeners.click[0]();
+ok(root.dataset.charts === 'off' && store.get('speculum.ui.charts') === 'off', 'Chart visibility applies + persists');
+const layoutBtns = rows[5].children[1].children;
+layoutBtns[1]._listeners.click[0]();
+ok(root.dataset.layout === 'compact' && store.get('speculum.ui.layout') === 'compact', 'Compact layout applies + persists');
 
 /* deck shells */
 const ids = ['p-kpi', 'p-throughput', 'p-gpu', 'p-context', 'p-ledger', 'p-requests', 'p-engines', 'p-events', 'p-pool',
-             'p-timeline', 'p-storage'];
-ok(ids.every(id => docById.get(id)), 'All 11 panel shells present');
+             'p-timeline', 'p-storage', 'p-raw'];
+ok(ids.every(id => docById.get(id)), 'All 12 panel shells present');
 ok(ids.every(id => docById.get(id).className.startsWith('g-')), 'Shells carry grid classes');
 ok(docById.get('foot').textContent.includes('pause'), 'Foot shows key help');
 
 /* --- panels: structure ---------------------------------------------------------- */
-const panelIds = ['p-kpi', 'p-throughput', 'p-gpu', 'p-context', 'p-ledger', 'p-requests', 'p-engines', 'p-events', 'p-pool'];
+const panelIds = ['p-kpi', 'p-throughput', 'p-gpu', 'p-context', 'p-ledger', 'p-requests', 'p-engines', 'p-events', 'p-pool', 'p-raw'];
 const panels = panelIds.map(id => ({ id, panel: panelOf(id) }));
-ok(panels.every(x => x.panel && byClass(x.panel, 'panel-head').length === 1 && byClass(x.panel, 'panel-body').length === 1), 'All 9 shells hold a built panel with head + body');
+ok(panels.every(x => x.panel && byClass(x.panel, 'panel-head').length === 1 && byClass(x.panel, 'panel-body').length === 1), 'All 10 shells hold a built panel with head + body');
 ok(panels.every(x => allClass(x.panel, 'stale-chip').length === 1), 'Every panel head carries the stale chip');
 
 if (MODE === 'live') {
@@ -416,6 +426,10 @@ if (MODE === 'live') {
   const tpsModel = tpsLabel ? allClass(tpsLabel, 'stat-model')[0] : null;
   ok(!!tpsModel && !tpsModel.hidden && tpsModel.textContent.length > 0,
      'Demo: decode-rate tile names its model as a label suffix');
+  const gpuCards = allClass(panels[2].panel, 'gpu-card');
+  ok(gpuCards.length === 2, 'Demo: two independent GPU cards');
+  ok(allClass(panels[2].panel, 'gpu-summary-item').length === 3, 'Demo: fleet summary has device, used VRAM, and total VRAM');
+  ok(allClass(panels[9].panel, 'raw-json').length === 1, 'Demo: raw JSON panel is present');
   const engCards = allClass(panels[6].panel, 'engine-card');
   ok(engCards.length === 1, 'Demo: one engine card (simulated runtime)');
   const cells = allClass(panels[8].panel, 'pool-cell');

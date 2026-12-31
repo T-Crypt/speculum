@@ -109,21 +109,24 @@ def _linux_processes():
         except OSError:
             pass
         found.append({"name": name, "pid": int(pid),
-                      "rss_gb": round(rss_kb / 1e6, 2) if rss_kb else None,
+                      # Keep small positive RSS values instead of rounding them to 0.0.
+                      "rss_gb": rss_kb / 1e6 if rss_kb else None,
                       "cmd": cmd[:120]})
     return found
 
 
 def _linux_load():
     try:
-        return [float(x) for x in open("/proc/loadavg").read().split()[:3]]
+        with open("/proc/loadavg") as f:
+            return [float(x) for x in f.read().split()[:3]]
     except OSError:
         return None
 
 
 def _linux_uptime_s():
     try:
-        return float(open("/proc/uptime").read().split()[0])
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
     except OSError:
         return None
 

@@ -21,6 +21,12 @@ export const prefs = {
   set reduceMotion(v) { save('motion', v); },
   get view() { return load('view', 'basic'); },             // 'basic' | 'advanced'
   set view(v) { save('view', v); },
+  get chartStyle() { return load('chartStyle', 'lines'); }, // 'lines' | 'bars'
+  set chartStyle(v) { save('chartStyle', v); },
+  get charts() { return load('charts', 'on'); },           // 'on' | 'off'
+  set charts(v) { save('charts', v); },
+  get layout() { return load('layout', 'standard'); },     // 'standard' | 'compact'
+  set layout(v) { save('layout', v); },
 };
 
 /* --- tokens --------------------------------------------------------------- */
@@ -203,7 +209,7 @@ export function sparkCanvas(cls = '', label = 'trend') {
 /* 1.5 px line in the passed accent with a soft same-color glow (static,
    nothing to reduce under reduced motion), area fill fading .28 → 0.
    data: oldest → newest. */
-export function paintSpark(canvas, data, color) {
+export function paintSpark(canvas, data, color, style = 'line') {
   if (!canvas) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = canvas.clientWidth || 120, h = canvas.clientHeight || 32;
@@ -226,6 +232,18 @@ export function paintSpark(canvas, data, color) {
   let lo = Math.min(...valid), hi = Math.max(...valid);
   if (hi - lo < 1e-9) { hi += 1; }
   const col = color || cssVar('--accent');
+  if (style === 'bars') {
+    ctx.fillStyle = col;
+    ctx.globalAlpha = 0.72;
+    const slot = w / Math.max(1, nums.length);
+    nums.forEach((v, i) => {
+      if (v == null) return;
+      const bh = Math.max(1, ((v - lo) / (hi - lo)) * (h - 6));
+      ctx.fillRect(i * slot + 0.5, h - 3 - bh, Math.max(1, slot - 1), bh);
+    });
+    ctx.globalAlpha = 1;
+    return;
+  }
   ctx.lineJoin = 'round';
   ctx.strokeStyle = col;
   ctx.lineWidth = 1.5;
