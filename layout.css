@@ -25,13 +25,14 @@
 .g-throughput { grid-column: 1 / 8; }
 .g-context    { grid-column: 8 / 13; }
 .g-timeline   { grid-column: 1 / -1; }
-.g-gpu        { grid-column: 1 / 5; }
-.g-ledger     { grid-column: 5 / 9; }
-.g-storage    { grid-column: 9 / 13; }
+.g-gpu        { grid-column: 1 / -1; }
+.g-ledger     { grid-column: 1 / 7; }
+.g-storage    { grid-column: 7 / 13; }
 .g-requests   { grid-column: 1 / -1; }
 .g-leader     { grid-column: 1 / -1; }
 .g-events     { grid-column: 1 / 8; }
 .g-pool       { grid-column: 8 / 13; }
+.g-raw        { grid-column: 1 / -1; }
 
 /* engines: one card per engine, from the registry */
 .g-engines {
@@ -73,7 +74,8 @@
 .deck.view-basic .g-ledger,
 .deck.view-basic .g-requests,
 .deck.view-basic .g-events,
-.deck.view-basic .g-pool { display: none; }
+.deck.view-basic .g-pool,
+.deck.view-basic .g-raw { display: none; }
 
 /* --- top bar (48px, full-bleed hairline over the centred deck) -------------- */
 .topbar {
@@ -99,8 +101,8 @@
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 700;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-transform: none;
   color: var(--text-1);
 }
 .topbar .brand span { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em; text-transform: lowercase; color: var(--text-3); }
@@ -146,6 +148,18 @@
   background: var(--surface-2);
 }
 
+/* --- optional visual layouts ---------------------------------------------------- */
+[data-layout="compact"] .deck {
+  gap: var(--sp-2);
+  max-width: 1400px;
+  padding-top: var(--sp-2);
+}
+[data-layout="compact"] .panel { padding: var(--sp-3); gap: var(--sp-2); }
+[data-layout="compact"] .panel--flush > .panel-head { padding: var(--sp-2) var(--sp-3); }
+[data-layout="compact"] .panel--flush > .panel-body { padding: 0 var(--sp-3) var(--sp-3); }
+[data-charts="off"] .sparkline,
+[data-charts="off"] .tp-canvas { display: none; }
+
 /* --- responsive ------------------------------------------------------------------ */
 /* 1440 px: the deck is still full-width here (cap 1720) — only KPI spacing
    tightens (components.css); the grid stays 12 columns */
@@ -157,8 +171,8 @@
   .g-context,   /* signature panel keeps the full row at 6 columns */
   .g-events,
   .g-pool { grid-column: 1 / 7; }
-  .g-gpu    { grid-column: 1 / 4; }
-  .g-ledger { grid-column: 4 / 7; }
+  .g-gpu    { grid-column: 1 / -1; }
+  .g-ledger { grid-column: 1 / 7; }
   .g-storage { grid-column: 1 / 7; }   /* its own row at 6 columns, GPU + ledger keep theirs */
   /* Basic at 6 columns: KPI full row, throughput + GPU share one (3 + 3),
      engines full row — nothing left empty */
@@ -194,7 +208,7 @@
      a row of its own — nothing is clipped, so the page never scrolls sideways.
      Above 768 px the bar stays a single 48 px row. */
   .g-kpi, .g-throughput, .g-gpu, .g-context, .g-ledger, .g-timeline, .g-storage, .g-leader,
-  .g-requests, .g-engines, .g-events, .g-pool { grid-column: 1 / -1; }
+  .g-requests, .g-engines, .g-events, .g-pool, .g-raw { grid-column: 1 / -1; }
   .g-engines { grid-template-columns: 1fr; }
   /* Basic at one column: four stacked rows, in DOM order */
   .deck.view-basic { grid-template-areas: "kpi" "tp" "gpu" "tl" "eng"; }
