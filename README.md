@@ -2,9 +2,11 @@
 
 Speculum is an open-source dashboard for local and networked LLM fleets. A Python standard-library collector polls engines and GPU devices. The browser UI uses plain HTML, CSS, and JavaScript with no build step.
 
-![Speculum dashboard overview](assets/overview.jpg)
+![Speculum advanced demo overview](assets/overview.jpg)
 
-![Speculum engine and event panels](assets/engines-events.jpg)
+![Speculum advanced demo engine and event panels](assets/engines-events.jpg)
+
+Screenshots show the advanced demo view with simulated data.
 
 ## Quick start
 
